@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# macOS
+.DS_Store
+
+# Data — never commit real datasets or the warehouse
+app/data/
+source_data/
+*.duckdb
+*.parquet
+*.db
+
+# Local working files / batch outputs (may contain real data)
+questions.txt
+answers.md
+answers.json

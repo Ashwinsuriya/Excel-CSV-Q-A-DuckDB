@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Spreadsheet Q&amp;A</title>
+<style>
+  :root { font-family: -apple-system, system-ui, sans-serif; }
+  body { max-width: 860px; margin: 2rem auto; padding: 0 1rem; color: #1a1a1a; }
+  h1 { font-size: 1.4rem; }
+  section { margin-bottom: 1.5rem; }
+  .card { border: 1px solid #ddd; border-radius: 8px; padding: 1rem; }
+  button { padding: .5rem 1rem; border: 0; border-radius: 6px;
+           background: #2563eb; color: #fff; cursor: pointer; font-size: .95rem; }
+  button:disabled { background: #9bb4e8; cursor: default; }
+  input[type=text] { width: 100%; padding: .6rem; font-size: 1rem;
+                     border: 1px solid #ccc; border-radius: 6px; box-sizing: border-box; }
+  pre { background: #0f172a; color: #e2e8f0; padding: .8rem; border-radius: 6px;
+        overflow-x: auto; font-size: .85rem; white-space: pre-wrap; }
+  table { border-collapse: collapse; width: 100%; font-size: .85rem; }
+  th, td { border: 1px solid #e2e8f0; padding: .35rem .6rem; text-align: left; }
+  th { background: #f1f5f9; }
+  .muted { color: #64748b; font-size: .85rem; }
+  .err { color: #b91c1c; font-weight: 600; }
+  .label { font-weight: 600; margin: 1rem 0 .3rem; }
+  #catalog { font-size: .8rem; }
+  #catalog details { margin-bottom: .4rem; }
+  .turn { border: 1px solid #e2e8f0; border-radius: 8px; padding: .8rem 1rem;
+          margin-bottom: .9rem; }
+  .turn .q { font-weight: 600; }
+  .turn .ts { float: right; }
+</style>
+</head>
+<body>
+  <h1>Spreadsheet Q&amp;A <span class="muted">— DuckDB + text-to-SQL</span></h1>
+
+  <section class="card">
+    <div class="label">1. Upload spreadsheets (.xlsx / .xls / .csv)</div>
+    <input type="file" id="files" multiple
+           accept=".xlsx,.xls,.xlsm,.csv" />
+    <button id="uploadBtn" onclick="upload()">Upload</button>
+    <div id="uploadStatus" class="muted"></div>
+    <div id="catalog"></div>
+  </section>
+
+  <section class="card">
+    <div class="label">2. Ask a question</div>
+    <input type="text" id="question"
+           placeholder="e.g. Total revenue by region across all sheets"
+           onkeydown="if(event.key==='Enter') ask()" />
+    <p><button id="askBtn" onclick="ask()" disabled>Ask</button></p>
+    <div class="label">History</div>
+    <div id="history"><span class="muted">No questions yet.</span></div>
+  </section>
+
+<script>
+let turns = [];
+
+function esc(s){ return String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+
+window.addEventListener('DOMContentLoaded', init);
+
+async function init(){
+  // Reflect any datasets already loaded in the persisted warehouse.
+  try {
+    const c = await (await fetch('/catalog')).json();
+    if(c.catalog && c.catalog.length){
+      renderCatalog(c.catalog);
+      document.getElementById('uploadStatus').innerHTML =
+        `<b>${c.tables.length}</b> dataset(s) already loaded.`;
+      document.getElementById('askBtn').disabled = false;
+    }
+  } catch(e){ /* leave empty on first run */ }
+  // Load saved Q&A history.
+  try {
+    turns = await (await fetch('/history')).json();
+    renderHistory();
+  } catch(e){ /* leave empty */ }
+}
+
+async function upload(){
+  const input = document.getElementById('files');
+  const status = document.getElementById('uploadStatus');
+  if(!input.files.length){ status.textContent = 'Choose at least one file.'; return; }
+  const btn = document.getElementById('uploadBtn');
+  btn.disabled = true; status.textContent = 'Uploading & ingesting…';
+  const fd = new FormData();
+  for(const f of input.files) fd.append('files', f);
+  try {
+    const r = await fetch('/upload', { method: 'POST', body: fd });
+    const data = await r.json();
+    if(!r.ok){ throw new Error(data.detail || 'Upload failed'); }
+    status.innerHTML = `Loaded <b>${data.catalog.length}</b> table(s).`;
+    renderCatalog(data.catalog);
+    document.getElementById('askBtn').disabled = false;
+  } catch(e){
+    status.innerHTML = `<span class="err">${esc(e.message)}</span>`;
+  } finally { btn.disabled = false; }
+}
+
+function renderCatalog(catalog){
+  const el = document.getElementById('catalog');
+  const total = catalog.reduce((s, t) => s + (t.row_count || 0), 0);
+  const summary = `<div class="label">Total ingested: ${total.toLocaleString()} rows across ${catalog.length} sheets</div>`;
+  el.innerHTML = summary + catalog.map(t => `
+    <details>
+      <summary><b>${esc(t.name)}</b> <span class="muted">(${(t.row_count || 0).toLocaleString()} rows, ${t.columns.length} cols)</span></summary>
+      <ul>${t.columns.map(c =>
+        `<li>${esc(c.name)} <span class="muted">${esc(c.dtype)}</span> — ${esc(c.samples.join(', '))}</li>`
+      ).join('')}</ul>
+    </details>`).join('');
+}
+
+async function ask(){
+  const box = document.getElementById('question');
+  const q = box.value.trim();
+  if(!q){ return; }
+  const btn = document.getElementById('askBtn');
+  btn.disabled = true;
+  try {
+    const r = await fetch('/ask', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ question: q })
+    });
+    const data = await r.json();
+    if(!r.ok){ throw new Error(data.detail || 'Request failed'); }
+    // Prepend the new turn (newest-first), mirroring how /history stores it.
+    turns.unshift({
+      ts: new Date().toISOString().slice(0, 19).replace('T', ' '),
+      question: q, sql: data.sql, answer: data.answer,
+      error: data.error, preview: data.rows
+    });
+    renderHistory();
+    box.value = '';
+  } catch(e){
+    turns.unshift({ ts: '', question: q, error: e.message });
+    renderHistory();
+  } finally { btn.disabled = false; }
+}
+
+function renderHistory(){
+  const el = document.getElementById('history');
+  if(!turns.length){ el.innerHTML = '<span class="muted">No questions yet.</span>'; return; }
+  el.innerHTML = turns.map(renderTurn).join('');
+}
+
+function renderTurn(t){
+  let h = `<div class="turn"><span class="ts muted">${esc(t.ts || '')}</span>` +
+          `<div class="q">${esc(t.question)}</div>`;
+  if(t.error){ h += `<div class="err">${esc(t.error)}</div>`; }
+  if(t.answer){ h += `<div>${esc(t.answer)}</div>`; }
+  if(t.sql){ h += `<div class="label">SQL</div><pre>${esc(t.sql)}</pre>`; }
+  const rows = t.preview;
+  if(rows && rows.length){
+    const cols = Object.keys(rows[0]);
+    h += `<div class="label">Result</div><div style="overflow-x:auto"><table>`;
+    h += '<tr>' + cols.map(c => `<th>${esc(c)}</th>`).join('') + '</tr>';
+    h += rows.map(row =>
+      '<tr>' + cols.map(c => `<td>${row[c]===null?'':esc(row[c])}</td>`).join('') + '</tr>'
+    ).join('');
+    h += '</table></div>';
+  }
+  return h + '</div>';
+}
+</script>
+</body>
+</html>
